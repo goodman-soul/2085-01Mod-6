@@ -85,6 +85,9 @@ static const char *request_schema_name_for_route(const ApiRoute *route) {
     if (strcmp(route->path, "/api/v1/sales") == 0) {
         return "SalesRequest";
     }
+    if (strcmp(route->path, "/api/v1/water-tickets") == 0) {
+        return "CreateWaterTicketRequest";
+    }
     return NULL;
 }
 
@@ -125,6 +128,20 @@ static json_t *request_example_for_route(const ApiRoute *route) {
         json_object_set_new(obj, "quantity", json_integer(5));
         json_object_set_new(obj, "unit_price_cents", json_integer(200));
         json_object_set_new(obj, "note", json_string("扫码售卖"));
+        json_object_set_new(obj, "ticket_no", json_string(""));
+        json_object_set_new(obj, "ticket_cents", json_integer(0));
+        return obj;
+    }
+    if (strcmp(route->path, "/api/v1/water-tickets") == 0) {
+        json_t *obj = json_object();
+        json_object_set_new(obj, "ticket_no", json_string("WP-2025-00001"));
+        json_object_set_new(obj, "ticket_type", json_string("PAPER"));
+        json_object_set_new(obj, "face_value_cents", json_integer(10000));
+        json_object_set_new(obj, "remaining_cents", json_integer(10000));
+        json_object_set_new(obj, "max_uses", json_integer(10));
+        json_object_set_new(obj, "expire_date", json_string("2025-12-31"));
+        json_object_set_new(obj, "park_id", json_string("PARK-001"));
+        json_object_set_new(obj, "note", json_string("季度水票"));
         return obj;
     }
     return NULL;
@@ -218,6 +235,9 @@ static json_t *build_request_schemas(void) {
     json_object_set_new(sales_props, "unit_price_cents",
                         make_integer_schema(0, 100000000));
     json_object_set_new(sales_props, "note", make_string_schema(0, 256));
+    json_object_set_new(sales_props, "ticket_no", make_string_schema(0, 64));
+    json_object_set_new(sales_props, "ticket_cents",
+                        make_integer_schema(0, 100000000));
     json_object_set_new(sales_schema, "properties", sales_props);
     json_t *sales_required = json_array();
     json_array_append_new(sales_required, json_string("sku"));
@@ -226,45 +246,120 @@ static json_t *build_request_schemas(void) {
     json_object_set_new(sales_schema, "required", sales_required);
     json_object_set_new(schemas, "SalesRequest", sales_schema);
 
+    json_t *ticket_schema = json_object();
+    json_object_set_new(ticket_schema, "type", json_string("object"));
+    json_t *ticket_props = json_object();
+    json_object_set_new(ticket_props, "ticket_no", make_string_schema(1, 64));
+    json_t *ticket_type_schema = json_object();
+    json_object_set_new(ticket_type_schema, "type", json_string("string"));
+    json_t *ticket_type_enum = json_array();
+    json_array_append_new(ticket_type_enum, json_string("PAPER"));
+    json_array_append_new(ticket_type_enum, json_string("ELECTRONIC"));
+    json_object_set_new(ticket_type_schema, "enum", ticket_type_enum);
+    json_object_set_new(ticket_props, "ticket_type", ticket_type_schema);
+    json_object_set_new(ticket_props, "face_value_cents",
+                        make_integer_schema(1, 100000000));
+    json_object_set_new(ticket_props, "remaining_cents",
+                        make_integer_schema(0, 100000000));
+    json_object_set_new(ticket_props, "max_uses", make_integer_schema(1, 10000));
+    json_object_set_new(ticket_props, "expire_date", make_string_schema(10, 10));
+    json_object_set_new(ticket_props, "park_id", make_string_schema(0, 64));
+    json_object_set_new(ticket_props, "note", make_string_schema(0, 256));
+    json_object_set_new(ticket_schema, "properties", ticket_props);
+    json_t *ticket_required = json_array();
+    json_array_append_new(ticket_required, json_string("ticket_no"));
+    json_array_append_new(ticket_required, json_string("ticket_type"));
+    json_array_append_new(ticket_required, json_string("face_value_cents"));
+    json_array_append_new(ticket_required, json_string("expire_date"));
+    json_object_set_new(ticket_schema, "required", ticket_required);
+    json_object_set_new(schemas, "CreateWaterTicketRequest", ticket_schema);
+
     return schemas;
 }
 
 static void add_route_specific_parameters(const ApiRoute *route, json_t *operation) {
-    if (strcmp(route->method, MHD_HTTP_METHOD_GET) != 0 ||
-        strcmp(route->path, "/api/v1/movements") != 0) {
-        return;
+    json_t *parameters = json_array();
+    int has_params = 0;
+
+    if (strcmp(route->method, MHD_HTTP_METHOD_GET) == 0 &&
+        strcmp(route->path, "/api/v1/movements") == 0) {
+        json_t *type_param = json_object();
+        json_object_set_new(type_param, "name", json_string("type"));
+        json_object_set_new(type_param, "in", json_string("query"));
+        json_object_set_new(type_param, "description",
+                            json_string("流水类型过滤，可选 IN/OUT"));
+        json_t *type_schema = json_object();
+        json_object_set_new(type_schema, "type", json_string("string"));
+        json_t *type_enum = json_array();
+        json_array_append_new(type_enum, json_string("IN"));
+        json_array_append_new(type_enum, json_string("OUT"));
+        json_object_set_new(type_schema, "enum", type_enum);
+        json_object_set_new(type_param, "schema", type_schema);
+        json_array_append_new(parameters, type_param);
+        has_params = 1;
     }
 
-    json_t *parameters = json_array();
+    if (strcmp(route->method, MHD_HTTP_METHOD_GET) == 0 &&
+        (strcmp(route->path, "/api/v1/movements") == 0 ||
+         strcmp(route->path, "/api/v1/water-tickets") == 0)) {
+        json_t *limit_param = json_object();
+        json_object_set_new(limit_param, "name", json_string("limit"));
+        json_object_set_new(limit_param, "in", json_string("query"));
+        json_object_set_new(limit_param, "description",
+                            json_string("返回条数，默认50，范围1-200"));
+        json_t *limit_schema = json_object();
+        json_object_set_new(limit_schema, "type", json_string("integer"));
+        json_object_set_new(limit_schema, "minimum", json_integer(1));
+        json_object_set_new(limit_schema, "maximum", json_integer(200));
+        json_object_set_new(limit_schema, "default", json_integer(50));
+        json_object_set_new(limit_param, "schema", limit_schema);
+        json_array_append_new(parameters, limit_param);
+        has_params = 1;
+    }
 
-    json_t *type_param = json_object();
-    json_object_set_new(type_param, "name", json_string("type"));
-    json_object_set_new(type_param, "in", json_string("query"));
-    json_object_set_new(type_param, "description",
-                        json_string("流水类型过滤，可选 IN/OUT"));
-    json_t *type_schema = json_object();
-    json_object_set_new(type_schema, "type", json_string("string"));
-    json_t *type_enum = json_array();
-    json_array_append_new(type_enum, json_string("IN"));
-    json_array_append_new(type_enum, json_string("OUT"));
-    json_object_set_new(type_schema, "enum", type_enum);
-    json_object_set_new(type_param, "schema", type_schema);
-    json_array_append_new(parameters, type_param);
+    if (strcmp(route->method, MHD_HTTP_METHOD_GET) == 0 &&
+        strcmp(route->path, "/api/v1/water-tickets") == 0) {
+        json_t *status_param = json_object();
+        json_object_set_new(status_param, "name", json_string("status"));
+        json_object_set_new(status_param, "in", json_string("query"));
+        json_object_set_new(status_param, "description",
+                            json_string("水票状态过滤：ACTIVE/USED_UP/EXPIRED/CANCELLED"));
+        json_t *status_schema = json_object();
+        json_object_set_new(status_schema, "type", json_string("string"));
+        json_object_set_new(status_param, "schema", status_schema);
+        json_array_append_new(parameters, status_param);
 
-    json_t *limit_param = json_object();
-    json_object_set_new(limit_param, "name", json_string("limit"));
-    json_object_set_new(limit_param, "in", json_string("query"));
-    json_object_set_new(limit_param, "description",
-                        json_string("返回条数，默认50，范围1-200"));
-    json_t *limit_schema = json_object();
-    json_object_set_new(limit_schema, "type", json_string("integer"));
-    json_object_set_new(limit_schema, "minimum", json_integer(1));
-    json_object_set_new(limit_schema, "maximum", json_integer(200));
-    json_object_set_new(limit_schema, "default", json_integer(50));
-    json_object_set_new(limit_param, "schema", limit_schema);
-    json_array_append_new(parameters, limit_param);
+        json_t *no_param = json_object();
+        json_object_set_new(no_param, "name", json_string("ticket_no"));
+        json_object_set_new(no_param, "in", json_string("query"));
+        json_object_set_new(no_param, "description",
+                            json_string("水票编号模糊搜索"));
+        json_t *no_schema = json_object();
+        json_object_set_new(no_schema, "type", json_string("string"));
+        json_object_set_new(no_param, "schema", no_schema);
+        json_array_append_new(parameters, no_param);
+        has_params = 1;
+    }
 
-    json_object_set_new(operation, "parameters", parameters);
+    if (strcmp(route->method, MHD_HTTP_METHOD_GET) == 0 &&
+        strcmp(route->path, "/api/v1/daily-report") == 0) {
+        json_t *date_param = json_object();
+        json_object_set_new(date_param, "name", json_string("date"));
+        json_object_set_new(date_param, "in", json_string("query"));
+        json_object_set_new(date_param, "description",
+                            json_string("查询日期，格式 YYYY-MM-DD，默认当天"));
+        json_t *date_schema = json_object();
+        json_object_set_new(date_schema, "type", json_string("string"));
+        json_object_set_new(date_param, "schema", date_schema);
+        json_array_append_new(parameters, date_param);
+        has_params = 1;
+    }
+
+    if (has_params) {
+        json_object_set_new(operation, "parameters", parameters);
+    } else {
+        json_decref(parameters);
+    }
 }
 
 static void add_openapi_operation(json_t *paths, const ApiRoute *route) {
@@ -375,7 +470,8 @@ static json_t *build_openapi_document(const ApiRoute *routes, size_t route_count
     json_object_set_new(root, "servers", servers);
 
     json_t *tags = json_array();
-    const char *tag_names[] = {"System", "Auth", "Product", "Inventory"};
+    const char *tag_names[] = {"System", "Auth", "Product", "Inventory",
+                               "WaterTicket", "Report"};
     for (size_t i = 0; i < sizeof(tag_names) / sizeof(tag_names[0]); ++i) {
         json_t *tag = json_object();
         json_object_set_new(tag, "name", json_string(tag_names[i]));

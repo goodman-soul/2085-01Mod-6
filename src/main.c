@@ -312,6 +312,41 @@ static int db_exec(const char *sql) {
     return 0;
 }
 
+static int db_column_exists(const char *table, const char *column) {
+    char sql[256];
+    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    int found = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *col_name = (const char *)sqlite3_column_text(stmt, 1);
+        if (col_name != NULL && strcmp(col_name, column) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+static void db_add_column_if_missing(const char *table, const char *column_def) {
+    char col_name[128];
+    const char *p = column_def;
+    size_t i = 0;
+    while (*p && *p != ' ' && i < sizeof(col_name) - 1) {
+        col_name[i++] = *p++;
+    }
+    col_name[i] = '\0';
+    if (db_column_exists(table, col_name)) {
+        return;
+    }
+    char sql[512];
+    snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s;", table, column_def);
+    db_exec(sql);
+}
+
 static int db_init(void) {
     if (ensure_parent_dir(g_cfg.db_path) != 0) {
         fprintf(stderr, "[DB] 无法创建数据库目录: %s\n", g_cfg.db_path);
@@ -376,6 +411,37 @@ static int db_init(void) {
         "  FOREIGN KEY(operator_user_id) REFERENCES users(id)"
         ");"
 
+        "CREATE TABLE IF NOT EXISTS water_tickets ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  ticket_no TEXT NOT NULL UNIQUE,"
+        "  ticket_type TEXT NOT NULL CHECK(ticket_type IN ('PAPER','ELECTRONIC')),"
+        "  face_value_cents INTEGER NOT NULL CHECK(face_value_cents > 0),"
+        "  remaining_cents INTEGER NOT NULL CHECK(remaining_cents >= 0),"
+        "  max_uses INTEGER NOT NULL CHECK(max_uses > 0),"
+        "  used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0),"
+        "  expire_date TEXT NOT NULL,"
+        "  park_id TEXT NOT NULL,"
+        "  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','USED_UP','EXPIRED','CANCELLED')),"
+        "  note TEXT,"
+        "  created_by INTEGER NOT NULL,"
+        "  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        "  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        "  FOREIGN KEY(created_by) REFERENCES users(id)"
+        ");"
+
+        "CREATE TABLE IF NOT EXISTS ticket_redemptions ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  ticket_id INTEGER NOT NULL,"
+        "  movement_id INTEGER,"
+        "  redeemed_cents INTEGER NOT NULL CHECK(redeemed_cents > 0),"
+        "  park_id TEXT NOT NULL,"
+        "  operator_user_id INTEGER NOT NULL,"
+        "  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        "  FOREIGN KEY(ticket_id) REFERENCES water_tickets(id),"
+        "  FOREIGN KEY(movement_id) REFERENCES stock_movements(id),"
+        "  FOREIGN KEY(operator_user_id) REFERENCES users(id)"
+        ");"
+
         "CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);"
         "CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);"
         "CREATE INDEX IF NOT EXISTS idx_products_sku ON products(sku);"
@@ -383,6 +449,11 @@ static int db_init(void) {
         "stock_movements(product_id);"
         "CREATE INDEX IF NOT EXISTS idx_movements_created_at ON "
         "stock_movements(created_at);"
+        "CREATE INDEX IF NOT EXISTS idx_water_tickets_ticket_no ON water_tickets(ticket_no);"
+        "CREATE INDEX IF NOT EXISTS idx_water_tickets_park_id ON water_tickets(park_id);"
+        "CREATE INDEX IF NOT EXISTS idx_water_tickets_status ON water_tickets(status);"
+        "CREATE INDEX IF NOT EXISTS idx_ticket_redemptions_ticket_id ON ticket_redemptions(ticket_id);"
+        "CREATE INDEX IF NOT EXISTS idx_ticket_redemptions_created_at ON ticket_redemptions(created_at);"
 
         "INSERT OR IGNORE INTO products (sku, name, unit, stock_quantity) VALUES "
         "('SEED-WATER-550', '系统示例矿泉水550ml', '瓶', 50);";
@@ -390,6 +461,12 @@ static int db_init(void) {
     if (db_exec(schema_sql) != 0) {
         return -1;
     }
+
+    db_add_column_if_missing("users", "park_id TEXT DEFAULT 'PARK-001'");
+    db_add_column_if_missing("stock_movements", "payment_method TEXT DEFAULT 'CASH' CHECK(payment_method IN ('CASH','TICKET','MIXED'))");
+    db_add_column_if_missing("stock_movements", "cash_cents INTEGER DEFAULT 0 CHECK(cash_cents >= 0)");
+    db_add_column_if_missing("stock_movements", "ticket_cents INTEGER DEFAULT 0 CHECK(ticket_cents >= 0)");
+    db_add_column_if_missing("stock_movements", "park_id TEXT DEFAULT 'PARK-001'");
 
     return 0;
 }
@@ -1430,8 +1507,61 @@ static enum MHD_Result handle_sales(struct MHD_Connection *connection,
                             "note 需为字符串且不超过256字符");
     }
 
+    const char *ticket_no_opt = optional_string_field(body, "ticket_no", 64);
+    if (ticket_no_opt == NULL) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "ticket_no 需为字符串且不超过64字符");
+    }
+
+    int ticket_cents_input = 0;
+    int has_ticket_cents = 0;
+    if (parse_optional_int_field(body, "ticket_cents", 0, 100000000,
+                                 &ticket_cents_input, &has_ticket_cents) != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "ticket_cents 必须为非负整数");
+    }
+
     char sku_copy[65];
     snprintf(sku_copy, sizeof(sku_copy), "%s", sku);
+    char note_copy[257];
+    snprintf(note_copy, sizeof(note_copy), "%s", note ? note : "");
+
+    const int total_amount = sale_price * quantity;
+
+    int use_ticket = 0;
+    char ticket_no_copy[65];
+    if (ticket_no_opt != NULL && *ticket_no_opt != '\0') {
+        use_ticket = 1;
+        snprintf(ticket_no_copy, sizeof(ticket_no_copy), "%s", ticket_no_opt);
+        if (!has_ticket_cents) {
+            ticket_cents_input = total_amount;
+        }
+        if (ticket_cents_input > total_amount) {
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                                "ticket_cents 不能超过订单总金额");
+        }
+    }
+
+    char payment_method[16];
+    int cash_cents_val = 0;
+    int ticket_cents_val = 0;
+    if (use_ticket) {
+        ticket_cents_val = ticket_cents_input;
+        cash_cents_val = total_amount - ticket_cents_val;
+        if (cash_cents_val > 0 && ticket_cents_val > 0) {
+            snprintf(payment_method, sizeof(payment_method), "MIXED");
+        } else if (ticket_cents_val > 0) {
+            snprintf(payment_method, sizeof(payment_method), "TICKET");
+        } else {
+            snprintf(payment_method, sizeof(payment_method), "CASH");
+        }
+    } else {
+        cash_cents_val = total_amount;
+        snprintf(payment_method, sizeof(payment_method), "CASH");
+    }
 
     pthread_mutex_lock(&g_db_mutex);
 
@@ -1444,11 +1574,112 @@ static enum MHD_Result handle_sales(struct MHD_Connection *connection,
                             "需要登录");
     }
 
+    char user_park[64];
+    if (get_user_park_id(user.user_id, user_park, sizeof(user_park)) != 0) {
+        pthread_mutex_unlock(&g_db_mutex);
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "获取用户园区失败");
+    }
+
     if (begin_transaction() != 0) {
         pthread_mutex_unlock(&g_db_mutex);
         json_decref(body);
         return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
                             "DB_ERROR", "开启事务失败");
+    }
+
+    int ticket_id = 0;
+    int ticket_remaining = 0;
+    int ticket_max_uses = 0;
+    int ticket_used_count = 0;
+    char ticket_park[64] = {0};
+    char ticket_expire[16] = {0};
+    char ticket_status[16] = {0};
+
+    if (use_ticket) {
+        sqlite3_stmt *tstmt = NULL;
+        const char *tsql =
+            "SELECT id, remaining_cents, max_uses, used_count, park_id, "
+            "expire_date, status FROM water_tickets WHERE ticket_no = ? LIMIT 1;";
+        if (sqlite3_prepare_v2(g_db, tsql, -1, &tstmt, NULL) != SQLITE_OK) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "查询水票失败");
+        }
+        sqlite3_bind_text(tstmt, 1, ticket_no_copy, -1, SQLITE_TRANSIENT);
+        int trc = sqlite3_step(tstmt);
+        if (trc != SQLITE_ROW) {
+            sqlite3_finalize(tstmt);
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_NOT_FOUND, "TICKET_NOT_FOUND",
+                                "水票不存在");
+        }
+        ticket_id = sqlite3_column_int(tstmt, 0);
+        ticket_remaining = sqlite3_column_int(tstmt, 1);
+        ticket_max_uses = sqlite3_column_int(tstmt, 2);
+        ticket_used_count = sqlite3_column_int(tstmt, 3);
+        snprintf(ticket_park, sizeof(ticket_park), "%s",
+                 safe_col_text(tstmt, 4));
+        snprintf(ticket_expire, sizeof(ticket_expire), "%s",
+                 safe_col_text(tstmt, 5));
+        snprintf(ticket_status, sizeof(ticket_status), "%s",
+                 safe_col_text(tstmt, 6));
+        sqlite3_finalize(tstmt);
+
+        if (strcmp(ticket_status, "ACTIVE") != 0) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "水票状态异常：%s，无法核销", ticket_status);
+            return respond_error(connection, MHD_HTTP_CONFLICT,
+                                "TICKET_INVALID_STATUS", msg);
+        }
+
+        if (date_is_past(ticket_expire)) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_CONFLICT, "TICKET_EXPIRED",
+                                "水票已过期，无法使用");
+        }
+
+        if (strcmp(ticket_park, user_park) != 0) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "水票所属园区(%s)与当前操作员园区(%s)不一致，跨园区使用无效",
+                     ticket_park, user_park);
+            return respond_error(connection, MHD_HTTP_CONFLICT,
+                                "TICKET_PARK_MISMATCH", msg);
+        }
+
+        if (ticket_remaining < ticket_cents_val) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "水票剩余金额%d分不足，需抵扣%d分",
+                     ticket_remaining, ticket_cents_val);
+            return respond_error(connection, MHD_HTTP_CONFLICT,
+                                "TICKET_INSUFFICIENT", msg);
+        }
+
+        if (ticket_used_count >= ticket_max_uses) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_CONFLICT,
+                                "TICKET_USES_EXHAUSTED",
+                                "水票已达到最大使用次数，无法重复核销");
+        }
     }
 
     sqlite3_stmt *stmt = NULL;
@@ -1516,8 +1747,8 @@ static enum MHD_Result handle_sales(struct MHD_Connection *connection,
     const char *ins_sql =
         "INSERT INTO stock_movements "
         "(product_id, movement_type, quantity, unit_price_cents, note, "
-        "operator_user_id) "
-        "VALUES (?, 'OUT', ?, ?, ?, ?);";
+        "operator_user_id, payment_method, cash_cents, ticket_cents, park_id) "
+        "VALUES (?, 'OUT', ?, ?, ?, ?, ?, ?, ?, ?);";
 
     if (sqlite3_prepare_v2(g_db, ins_sql, -1, &stmt, NULL) != SQLITE_OK) {
         rollback_transaction();
@@ -1530,13 +1761,85 @@ static enum MHD_Result handle_sales(struct MHD_Connection *connection,
     sqlite3_bind_int(stmt, 1, product_id);
     sqlite3_bind_int(stmt, 2, quantity);
     sqlite3_bind_int(stmt, 3, sale_price);
-    sqlite3_bind_text(stmt, 4, note, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, note_copy, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 5, user.user_id);
+    sqlite3_bind_text(stmt, 6, payment_method, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 7, cash_cents_val);
+    sqlite3_bind_int(stmt, 8, ticket_cents_val);
+    sqlite3_bind_text(stmt, 9, user_park, -1, SQLITE_TRANSIENT);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        rollback_transaction();
+        pthread_mutex_unlock(&g_db_mutex);
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "写入流水失败");
+    }
 
-    if (rc != SQLITE_DONE || commit_transaction() != 0) {
+    sqlite3_int64 movement_id = sqlite3_last_insert_rowid(g_db);
+
+    if (use_ticket && ticket_cents_val > 0) {
+        const int new_remaining = ticket_remaining - ticket_cents_val;
+        const int new_used_count = ticket_used_count + 1;
+        const char *new_status =
+            (new_remaining <= 0 || new_used_count >= ticket_max_uses)
+                ? "USED_UP"
+                : "ACTIVE";
+
+        const char *tupd =
+            "UPDATE water_tickets SET remaining_cents = ?, used_count = ?, "
+            "status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;";
+        if (sqlite3_prepare_v2(g_db, tupd, -1, &stmt, NULL) != SQLITE_OK) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "更新水票失败");
+        }
+        sqlite3_bind_int(stmt, 1, new_remaining);
+        sqlite3_bind_int(stmt, 2, new_used_count);
+        sqlite3_bind_text(stmt, 3, new_status, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 4, ticket_id);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "更新水票失败");
+        }
+
+        const char *red_sql =
+            "INSERT INTO ticket_redemptions "
+            "(ticket_id, movement_id, redeemed_cents, park_id, operator_user_id) "
+            "VALUES (?, ?, ?, ?, ?);";
+        if (sqlite3_prepare_v2(g_db, red_sql, -1, &stmt, NULL) != SQLITE_OK) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "写入核销记录失败");
+        }
+        sqlite3_bind_int(stmt, 1, ticket_id);
+        sqlite3_bind_int64(stmt, 2, movement_id);
+        sqlite3_bind_int(stmt, 3, ticket_cents_val);
+        sqlite3_bind_text(stmt, 4, user_park, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 5, user.user_id);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+            rollback_transaction();
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "写入核销记录失败");
+        }
+    }
+
+    if (commit_transaction() != 0) {
         rollback_transaction();
         pthread_mutex_unlock(&g_db_mutex);
         json_decref(body);
@@ -1551,8 +1854,17 @@ static enum MHD_Result handle_sales(struct MHD_Connection *connection,
     json_object_set_new(data, "sku", json_string(sku_copy));
     json_object_set_new(data, "movement_type", json_string("OUT"));
     json_object_set_new(data, "quantity", json_integer(quantity));
+    json_object_set_new(data, "unit_price_cents", json_integer(sale_price));
+    json_object_set_new(data, "total_amount_cents", json_integer(total_amount));
+    json_object_set_new(data, "payment_method", json_string(payment_method));
+    json_object_set_new(data, "cash_cents", json_integer(cash_cents_val));
+    json_object_set_new(data, "ticket_cents", json_integer(ticket_cents_val));
     json_object_set_new(data, "new_stock", json_integer(new_stock));
     json_object_set_new(data, "operator", json_string(user.username));
+    json_object_set_new(data, "park_id", json_string(user_park));
+    if (use_ticket) {
+        json_object_set_new(data, "ticket_no", json_string(ticket_no_copy));
+    }
     return respond_success(connection, MHD_HTTP_OK, data);
 }
 
@@ -1804,6 +2116,520 @@ static enum MHD_Result route_movements(struct MHD_Connection *connection,
     return handle_movements(connection);
 }
 
+static int get_user_park_id(int user_id, char *out, size_t out_size) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT park_id FROM users WHERE id = ? LIMIT 1;";
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int(stmt, 1, user_id);
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+    const char *park = (const char *)sqlite3_column_text(stmt, 0);
+    if (park == NULL || *park == '\0') {
+        snprintf(out, out_size, "PARK-001");
+    } else {
+        snprintf(out, out_size, "%s", park);
+    }
+    sqlite3_finalize(stmt);
+    return 0;
+}
+
+static int is_valid_yyyy_mm_dd(const char *s) {
+    if (s == NULL || strlen(s) != 10) {
+        return 0;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (i == 4 || i == 7) {
+            if (s[i] != '-') return 0;
+        } else {
+            if (s[i] < '0' || s[i] > '9') return 0;
+        }
+    }
+    int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    int m = (s[5] - '0') * 10 + (s[6] - '0');
+    int d = (s[8] - '0') * 10 + (s[9] - '0');
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) {
+        return 0;
+    }
+    return 1;
+}
+
+static int date_is_past(const char *expire_date) {
+    time_t t = now_epoch();
+    struct tm *tm_info = localtime(&t);
+    char today[16];
+    strftime(today, sizeof(today), "%Y-%m-%d", tm_info);
+    return strcmp(expire_date, today) < 0;
+}
+
+static int parse_optional_int_field(json_t *obj, const char *key, int min, int max,
+                                     int *out, int *has) {
+    json_t *v = json_object_get(obj, key);
+    if (v == NULL || json_is_null(v)) {
+        *has = 0;
+        return 0;
+    }
+    if (!json_is_integer(v)) {
+        return -1;
+    }
+    json_int_t n = json_integer_value(v);
+    if (n < min || n > max) {
+        return -1;
+    }
+    *out = (int)n;
+    *has = 1;
+    return 0;
+}
+
+static enum MHD_Result handle_create_water_ticket(struct MHD_Connection *connection,
+                                                  ConnectionInfo *ci) {
+    char err[256];
+    json_t *body = NULL;
+    if (parse_json_body(ci, &body, err) != 0) {
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_JSON", err);
+    }
+
+    const char *ticket_no = NULL;
+    const char *ticket_type = NULL;
+    const char *expire_date = NULL;
+    const char *park_id_req = NULL;
+
+    if (require_string_field(body, "ticket_no", 64, &ticket_no) != 0 ||
+        require_string_field(body, "ticket_type", 16, &ticket_type) != 0 ||
+        require_string_field(body, "expire_date", 16, &expire_date) != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "ticket_no/ticket_type/expire_date 必填");
+    }
+
+    if (strcmp(ticket_type, "PAPER") != 0 && strcmp(ticket_type, "ELECTRONIC") != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "ticket_type 仅支持 PAPER 或 ELECTRONIC");
+    }
+
+    if (!is_valid_yyyy_mm_dd(expire_date)) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "expire_date 格式必须为 YYYY-MM-DD");
+    }
+
+    int face_value_cents = 0;
+    if (parse_int_field(body, "face_value_cents", 1, 100000000, &face_value_cents) != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "face_value_cents 必须为正整数");
+    }
+
+    int max_uses = 0;
+    int has_max_uses = 0;
+    if (parse_optional_int_field(body, "max_uses", 1, 10000, &max_uses, &has_max_uses) != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "max_uses 必须为正整数");
+    }
+    if (!has_max_uses) {
+        max_uses = 1;
+    }
+
+    int remaining_cents = 0;
+    int has_remaining = 0;
+    if (parse_optional_int_field(body, "remaining_cents", 0, 100000000, &remaining_cents,
+                                 &has_remaining) != 0) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "remaining_cents 必须为非负整数");
+    }
+    if (!has_remaining) {
+        remaining_cents = face_value_cents;
+    }
+    if (remaining_cents > face_value_cents) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "remaining_cents 不能大于 face_value_cents");
+    }
+
+    park_id_req = optional_string_field(body, "park_id", 64);
+    if (park_id_req == NULL) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "park_id 必须为字符串");
+    }
+
+    const char *note = optional_string_field(body, "note", 256);
+    if (note == NULL) {
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                            "note 需为字符串且不超过256字符");
+    }
+
+    char ticket_no_copy[65];
+    char ticket_type_copy[17];
+    char expire_date_copy[16];
+    char park_id_copy[65];
+    char note_copy[257];
+    snprintf(ticket_no_copy, sizeof(ticket_no_copy), "%s", ticket_no);
+    snprintf(ticket_type_copy, sizeof(ticket_type_copy), "%s", ticket_type);
+    snprintf(expire_date_copy, sizeof(expire_date_copy), "%s", expire_date);
+    if (park_id_req != NULL && *park_id_req != '\0') {
+        snprintf(park_id_copy, sizeof(park_id_copy), "%s", park_id_req);
+    }
+    snprintf(note_copy, sizeof(note_copy), "%s", note ? note : "");
+
+    pthread_mutex_lock(&g_db_mutex);
+
+    AuthUser user;
+    char token_hash[TOKEN_HASH_HEX_LEN + 1] = {0};
+    if (!authenticate_request(connection, &user, token_hash)) {
+        pthread_mutex_unlock(&g_db_mutex);
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
+                            "需要登录");
+    }
+
+    if (!is_admin_role(&user)) {
+        pthread_mutex_unlock(&g_db_mutex);
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_FORBIDDEN, "FORBIDDEN",
+                            "仅管理员可录入水票");
+    }
+
+    if (park_id_req == NULL || *park_id_req == '\0') {
+        if (get_user_park_id(user.user_id, park_id_copy, sizeof(park_id_copy)) != 0) {
+            pthread_mutex_unlock(&g_db_mutex);
+            json_decref(body);
+            return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "DB_ERROR", "获取用户园区失败");
+        }
+    }
+
+    const char *status = date_is_past(expire_date_copy) ? "EXPIRED" : "ACTIVE";
+    char status_copy[16];
+    snprintf(status_copy, sizeof(status_copy), "%s", status);
+
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "INSERT INTO water_tickets "
+        "(ticket_no, ticket_type, face_value_cents, remaining_cents, max_uses, "
+        "used_count, expire_date, park_id, status, note, created_by) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?);";
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        json_decref(body);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "录入水票预编译失败");
+    }
+
+    sqlite3_bind_text(stmt, 1, ticket_no_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, ticket_type_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, face_value_cents);
+    sqlite3_bind_int(stmt, 4, remaining_cents);
+    sqlite3_bind_int(stmt, 5, max_uses);
+    sqlite3_bind_text(stmt, 6, expire_date_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, park_id_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, status_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, note_copy, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 10, user.user_id);
+
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&g_db_mutex);
+    json_decref(body);
+
+    if (rc != SQLITE_DONE) {
+        if (rc == SQLITE_CONSTRAINT) {
+            return respond_error(connection, MHD_HTTP_CONFLICT, "CONFLICT",
+                                "水票编号已存在");
+        }
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "录入水票失败");
+    }
+
+    json_t *data = json_object();
+    json_object_set_new(data, "ticket_no", json_string(ticket_no_copy));
+    json_object_set_new(data, "ticket_type", json_string(ticket_type_copy));
+    json_object_set_new(data, "face_value_cents", json_integer(face_value_cents));
+    json_object_set_new(data, "remaining_cents", json_integer(remaining_cents));
+    json_object_set_new(data, "max_uses", json_integer(max_uses));
+    json_object_set_new(data, "expire_date", json_string(expire_date_copy));
+    json_object_set_new(data, "park_id", json_string(park_id_copy));
+    json_object_set_new(data, "status", json_string(status_copy));
+    return respond_success(connection, MHD_HTTP_CREATED, data);
+}
+
+static enum MHD_Result handle_list_water_tickets(struct MHD_Connection *connection) {
+    pthread_mutex_lock(&g_db_mutex);
+
+    AuthUser user;
+    char token_hash[TOKEN_HASH_HEX_LEN + 1] = {0};
+    if (!authenticate_request(connection, &user, token_hash)) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
+                            "需要登录");
+    }
+
+    const char *filter_status =
+        MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "status");
+    const char *filter_ticket_no =
+        MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "ticket_no");
+    int limit = parse_limit_query(connection);
+
+    char user_park[64];
+    if (get_user_park_id(user.user_id, user_park, sizeof(user_park)) != 0) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "获取用户园区失败");
+    }
+
+    char sql_buf[2048];
+    snprintf(sql_buf, sizeof(sql_buf),
+             "SELECT id, ticket_no, ticket_type, face_value_cents, remaining_cents, "
+             "max_uses, used_count, expire_date, park_id, status, note, created_at, "
+             "updated_at FROM water_tickets WHERE 1=1");
+    size_t sql_len = strlen(sql_buf);
+
+    int use_status = 0;
+    int use_ticket_no = 0;
+    if (filter_status != NULL && *filter_status != '\0') {
+        if (strcmp(filter_status, "ACTIVE") == 0 ||
+            strcmp(filter_status, "USED_UP") == 0 ||
+            strcmp(filter_status, "EXPIRED") == 0 ||
+            strcmp(filter_status, "CANCELLED") == 0) {
+            use_status = 1;
+        }
+    }
+    if (filter_ticket_no != NULL && *filter_ticket_no != '\0' &&
+        strlen(filter_ticket_no) <= 64) {
+        use_ticket_no = 1;
+    }
+
+    if (!is_admin_role(&user)) {
+        snprintf(sql_buf + sql_len, sizeof(sql_buf) - sql_len,
+                 " AND park_id = '%s'", user_park);
+        sql_len = strlen(sql_buf);
+    }
+    if (use_status) {
+        snprintf(sql_buf + sql_len, sizeof(sql_buf) - sql_len, " AND status = ?");
+        sql_len = strlen(sql_buf);
+    }
+    if (use_ticket_no) {
+        snprintf(sql_buf + sql_len, sizeof(sql_buf) - sql_len,
+                 " AND ticket_no LIKE ?");
+        sql_len = strlen(sql_buf);
+    }
+    snprintf(sql_buf + sql_len, sizeof(sql_buf) - sql_len,
+             " ORDER BY id DESC LIMIT ?;");
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql_buf, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "查询水票失败");
+    }
+
+    int idx = 1;
+    if (use_status) {
+        sqlite3_bind_text(stmt, idx++, filter_status, -1, SQLITE_TRANSIENT);
+    }
+    if (use_ticket_no) {
+        char like_buf[128];
+        snprintf(like_buf, sizeof(like_buf), "%%%s%%", filter_ticket_no);
+        sqlite3_bind_text(stmt, idx++, like_buf, -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int(stmt, idx, limit);
+
+    json_t *items = json_array();
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        json_t *it = json_object();
+        json_object_set_new(it, "id", json_integer(sqlite3_column_int(stmt, 0)));
+        json_object_set_new(it, "ticket_no", json_string(safe_col_text(stmt, 1)));
+        json_object_set_new(it, "ticket_type", json_string(safe_col_text(stmt, 2)));
+        json_object_set_new(it, "face_value_cents",
+                            json_integer(sqlite3_column_int(stmt, 3)));
+        json_object_set_new(it, "remaining_cents",
+                            json_integer(sqlite3_column_int(stmt, 4)));
+        json_object_set_new(it, "max_uses",
+                            json_integer(sqlite3_column_int(stmt, 5)));
+        json_object_set_new(it, "used_count",
+                            json_integer(sqlite3_column_int(stmt, 6)));
+        json_object_set_new(it, "expire_date", json_string(safe_col_text(stmt, 7)));
+        json_object_set_new(it, "park_id", json_string(safe_col_text(stmt, 8)));
+        json_object_set_new(it, "status", json_string(safe_col_text(stmt, 9)));
+        json_object_set_new(it, "note", json_string(safe_col_text(stmt, 10)));
+        json_object_set_new(it, "created_at", json_string(safe_col_text(stmt, 11)));
+        json_object_set_new(it, "updated_at", json_string(safe_col_text(stmt, 12)));
+        json_array_append_new(items, it);
+    }
+
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&g_db_mutex);
+
+    if (rc != SQLITE_DONE) {
+        json_decref(items);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "读取水票列表失败");
+    }
+
+    return respond_success(connection, MHD_HTTP_OK, items);
+}
+
+static enum MHD_Result handle_daily_report(struct MHD_Connection *connection) {
+    pthread_mutex_lock(&g_db_mutex);
+
+    AuthUser user;
+    char token_hash[TOKEN_HASH_HEX_LEN + 1] = {0};
+    if (!authenticate_request(connection, &user, token_hash)) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
+                            "需要登录");
+    }
+
+    const char *date_param =
+        MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "date");
+    char target_date[16];
+    if (date_param != NULL && *date_param != '\0') {
+        if (!is_valid_yyyy_mm_dd(date_param)) {
+            pthread_mutex_unlock(&g_db_mutex);
+            return respond_error(connection, MHD_HTTP_BAD_REQUEST, "INVALID_INPUT",
+                                "date 格式必须为 YYYY-MM-DD");
+        }
+        snprintf(target_date, sizeof(target_date), "%s", date_param);
+    } else {
+        time_t t = now_epoch();
+        struct tm *tm_info = localtime(&t);
+        strftime(target_date, sizeof(target_date), "%Y-%m-%d", tm_info);
+    }
+
+    char user_park[64];
+    if (get_user_park_id(user.user_id, user_park, sizeof(user_park)) != 0) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "获取用户园区失败");
+    }
+
+    char date_start[32];
+    char date_end[32];
+    snprintf(date_start, sizeof(date_start), "%s 00:00:00", target_date);
+    snprintf(date_end, sizeof(date_end), "%s 23:59:59", target_date);
+
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT "
+        "  COALESCE(SUM(CASE WHEN movement_type='OUT' THEN cash_cents ELSE 0 END), 0), "
+        "  COALESCE(SUM(CASE WHEN movement_type='OUT' THEN ticket_cents ELSE 0 END), 0), "
+        "  COALESCE(SUM(CASE WHEN movement_type='OUT' THEN quantity ELSE 0 END), 0), "
+        "  COALESCE(SUM(CASE WHEN movement_type='IN' THEN quantity ELSE 0 END), 0) "
+        "FROM stock_movements "
+        "WHERE created_at >= ? AND created_at <= ? AND park_id = ?;";
+
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "查询日报失败");
+    }
+
+    sqlite3_bind_text(stmt, 1, date_start, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, date_end, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, user_park, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "读取日报失败");
+    }
+
+    int cash_cents = sqlite3_column_int(stmt, 0);
+    int ticket_cents = sqlite3_column_int(stmt, 1);
+    int sold_qty = sqlite3_column_int(stmt, 2);
+    int in_qty = sqlite3_column_int(stmt, 3);
+    sqlite3_finalize(stmt);
+
+    const char *ticket_sql =
+        "SELECT COALESCE(SUM(redeemed_cents), 0), COUNT(*) "
+        "FROM ticket_redemptions "
+        "WHERE date(created_at) = ? AND park_id = ?;";
+    if (sqlite3_prepare_v2(g_db, ticket_sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "查询水票核销统计失败");
+    }
+    sqlite3_bind_text(stmt, 1, target_date, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, user_park, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    int redeemed_cents = 0;
+    int redeemed_count = 0;
+    if (rc == SQLITE_ROW) {
+        redeemed_cents = sqlite3_column_int(stmt, 0);
+        redeemed_count = sqlite3_column_int(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+
+    const char *detail_sql =
+        "SELECT m.id, p.sku, p.name, m.quantity, m.unit_price_cents, "
+        "m.payment_method, m.cash_cents, m.ticket_cents, u.username, m.created_at "
+        "FROM stock_movements m "
+        "JOIN products p ON p.id = m.product_id "
+        "JOIN users u ON u.id = m.operator_user_id "
+        "WHERE m.created_at >= ? AND m.created_at <= ? AND m.park_id = ? "
+        "ORDER BY m.id DESC;";
+    if (sqlite3_prepare_v2(g_db, detail_sql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return respond_error(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                            "DB_ERROR", "查询日报明细失败");
+    }
+    sqlite3_bind_text(stmt, 1, date_start, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, date_end, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, user_park, -1, SQLITE_TRANSIENT);
+
+    json_t *items = json_array();
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        json_t *it = json_object();
+        json_object_set_new(it, "id", json_integer(sqlite3_column_int(stmt, 0)));
+        json_object_set_new(it, "sku", json_string(safe_col_text(stmt, 1)));
+        json_object_set_new(it, "product_name", json_string(safe_col_text(stmt, 2)));
+        json_object_set_new(it, "quantity", json_integer(sqlite3_column_int(stmt, 3)));
+        json_object_set_new(it, "unit_price_cents",
+                            json_integer(sqlite3_column_int(stmt, 4)));
+        json_object_set_new(it, "payment_method",
+                            json_string(safe_col_text(stmt, 5)));
+        json_object_set_new(it, "cash_cents",
+                            json_integer(sqlite3_column_int(stmt, 6)));
+        json_object_set_new(it, "ticket_cents",
+                            json_integer(sqlite3_column_int(stmt, 7)));
+        json_object_set_new(it, "operator", json_string(safe_col_text(stmt, 8)));
+        json_object_set_new(it, "created_at", json_string(safe_col_text(stmt, 9)));
+        json_array_append_new(items, it);
+    }
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&g_db_mutex);
+
+    json_t *data = json_object();
+    json_t *summary = json_object();
+    json_object_set_new(summary, "date", json_string(target_date));
+    json_object_set_new(summary, "park_id", json_string(user_park));
+    json_object_set_new(summary, "cash_income_cents", json_integer(cash_cents));
+    json_object_set_new(summary, "ticket_deduction_cents", json_integer(ticket_cents));
+    json_object_set_new(summary, "total_income_cents",
+                        json_integer(cash_cents + ticket_cents));
+    json_object_set_new(summary, "tickets_redeemed_count",
+                        json_integer(redeemed_count));
+    json_object_set_new(summary, "tickets_redeemed_cents",
+                        json_integer(redeemed_cents));
+    json_object_set_new(summary, "sold_quantity", json_integer(sold_qty));
+    json_object_set_new(summary, "inbound_quantity", json_integer(in_qty));
+
+    json_object_set_new(data, "summary", summary);
+    json_object_set_new(data, "movements", items);
+    return respond_success(connection, MHD_HTTP_OK, data);
+}
+
 static enum MHD_Result route_openapi_doc(struct MHD_Connection *connection,
                                          ConnectionInfo *ci);
 
@@ -1811,6 +2637,23 @@ static enum MHD_Result route_swagger_ui(struct MHD_Connection *connection,
                                         ConnectionInfo *ci) {
     (void)ci;
     return docs_send_swagger_ui(connection);
+}
+
+static enum MHD_Result route_create_water_ticket(struct MHD_Connection *connection,
+                                                 ConnectionInfo *ci) {
+    return handle_create_water_ticket(connection, ci);
+}
+
+static enum MHD_Result route_list_water_tickets(struct MHD_Connection *connection,
+                                                ConnectionInfo *ci) {
+    (void)ci;
+    return handle_list_water_tickets(connection);
+}
+
+static enum MHD_Result route_daily_report(struct MHD_Connection *connection,
+                                          ConnectionInfo *ci) {
+    (void)ci;
+    return handle_daily_report(connection);
 }
 
 static enum MHD_Result route_home(struct MHD_Connection *connection,
@@ -1838,11 +2681,17 @@ static const ApiRoute g_api_routes[] = {
     {MHD_HTTP_METHOD_POST, "/api/v1/inbound", route_inbound, "Inbound",
      "入库（进货）", "Inventory", 1, 1, 1},
     {MHD_HTTP_METHOD_POST, "/api/v1/sales", route_sales, "Sales",
-     "销售出库", "Inventory", 1, 1, 1},
+     "销售出库（支持水票核销）", "Inventory", 1, 1, 1},
     {MHD_HTTP_METHOD_GET, "/api/v1/inventory", route_inventory, "Inventory Summary",
      "库存汇总与明细", "Inventory", 0, 0, 1},
     {MHD_HTTP_METHOD_GET, "/api/v1/movements", route_movements, "Movement History",
      "库存流水查询", "Inventory", 1, 0, 1},
+    {MHD_HTTP_METHOD_POST, "/api/v1/water-tickets", route_create_water_ticket,
+     "Create Water Ticket", "录入水票（管理员）", "WaterTicket", 1, 1, 1},
+    {MHD_HTTP_METHOD_GET, "/api/v1/water-tickets", route_list_water_tickets,
+     "List Water Tickets", "查询水票列表", "WaterTicket", 1, 0, 1},
+    {MHD_HTTP_METHOD_GET, "/api/v1/daily-report", route_daily_report,
+     "Daily Report", "日报（现金收入与水票抵扣分开统计）", "Report", 1, 0, 1},
     {MHD_HTTP_METHOD_GET, "/api/v1/openapi.json", route_openapi_doc,
      "OpenAPI Document", "自动生成的 OpenAPI 文档", "System", 0, 0, 1},
     {MHD_HTTP_METHOD_GET, "/docs", route_swagger_ui, "Swagger UI",
